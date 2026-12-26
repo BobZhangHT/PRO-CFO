@@ -1,5 +1,6 @@
 """Build print assets exclusively from saved study summaries."""
 
+import hashlib
 import json
 import re
 import sys
@@ -353,6 +354,7 @@ ABLATIONS = (
 )
 WPRT = tuple(f"W{i}" for i in range(1, 7))
 IMMEDIATE = MAIN[:4]
+MATCHED = "TITE-PRO-ISO-1.5m"
 REDESIGN_DELAYED = ("PRO-CFO", "f-PRO-CFO", "TITE-PRO-ISO")
 WORDS = ("One", "Two", "Three", "Four", "Five", "Six")
 
@@ -431,7 +433,7 @@ def redesign_frames(case):
             frame["od_sel_mcse"] = frame["overdose_sel_mcse"]
     return (
         grid(immediate, scenario=WPRT, design=IMMEDIATE),
-        grid(late, rate=W_RATES, scenario=WPRT, design=REDESIGN_DELAYED),
+        grid(late, rate=W_RATES, scenario=WPRT, design=(*REDESIGN_DELAYED, MATCHED)),
     )
 
 
@@ -611,6 +613,7 @@ def scenario_tables(fixed):
     planned = int(fixed.N.iloc[0])
     scenarios = []
     performance = []
+    errors = []
     for label, scenario in FIXED_SCENARIOS.items():
         frame = fixed[fixed.scenario == label].set_index("design").loc[list(MAIN)]
         if not frame.regime.eq(scenario["regime"]).all():
@@ -627,6 +630,7 @@ def scenario_tables(fixed):
                 str(scenario["true_mtd"] or "None"),
             ]
         )
+        errors.extend((frame.pcs_mcse.max(), frame.od_alloc_mcse.max()))
         performance.append(
             [
                 label,
@@ -671,10 +675,11 @@ Scen. & P-CFO & P-BOIN & P-ISO & CFO & BOIN & P-CFO & P-BOIN & P-ISO & CFO & BOI
         + body(performance)
         + r"""\bottomrule
 \end{tabular*}
-\par\smallskip\raggedright\footnotesize P-CFO, P-BOIN, and P-ISO abbreviate PRO-CFO, PRO-BOIN, and PRO-ISO; correct choice in S11--S12 is nonselection.
+\par\smallskip\raggedright\footnotesize P- denotes PRO-. In S11--S12, nonselection is correct. All MCSEs $\le @BOUND@$ pp.
 \end{table}
 """
     )
+    s5 = s5.replace("@BOUND@", mcse_bound(errors))
     s5 = s5.replace("@R@", latex_count(reps)).replace("@N@", fmt(planned, 0))
     (T / "tab_s1_scenarios.tex").write_text(s1, encoding="utf8")
     (T / "tab_s5_full_fixed.tex").write_text(s5, encoding="utf8")
@@ -1168,6 +1173,24 @@ def paper_macros(
         *((name, late[late.rate == rate]) for rate, name in W_RATES.items()),
     ]:
         paired = pairs[prefix]
+        if prefix != "WPRT":
+            matched = frame.design == MATCHED
+            stem = prefix + "VsTiteISOMatched"
+            macros[prefix + "TiteISOMatchedBlindEsc"] = mean(
+                frame.loc[matched, "blind_esc_pct"]
+            )
+            frame = frame[~matched]
+            mask = paired.contrast == "f-PRO-CFO - " + MATCHED
+            stats = pair_stats(paired[mask])
+            macros[stem + "PCS"], macros[stem + "PCSMCSE"] = stats["PCS"]
+            for metric in ("ODAlloc", "Months"):
+                macros[stem + metric + "Abs"] = abs(stats[metric][0])
+            paired = paired[~mask]
+            for label, ids in (("Tolerable", WPRT[:4]), ("Toxic", WPRT[4:])):
+                key = prefix + label + "VsTiteISOPCS"
+                macros[key] = mean(paired.loc[paired.scenario.isin(ids), "pcs_diff"])
+                if label == "Tolerable":
+                    macros[key + "Abs"] = abs(macros[key])
         reference = "PRO-CFO" if prefix == "WPRT" else "f-PRO-CFO"
         emit(macros, prefix, frame, reference)
         wins(macros, prefix, frame, reference)
@@ -1218,6 +1241,38 @@ def paper_macros(
     gain, error = pair_stats(pairs["Selector"])["PCS"]
     macros["MatchedBOINSelectorGain"] = fmt(gain, 2)
     macros["MatchedBOINSelectorGainMCSE"] = error
+    # Simple effects within each allocation rule and each final selector.
+    cfo = macros["AblationVsRateMinPCS"]
+    post = macros["AblationVsProBOINPostProbPCS"]
+    rate, rate_error = pair_stats(pairs["Allocation"])["PCS"]
+    macros["FactorialCFOSelectorGain"] = fmt(cfo, 2)
+    macros["FactorialCFOSelectorGainMCSE"] = macros["AblationVsRateMinPCSMCSE"]
+    macros["FactorialBOINAllocGain"] = fmt(rate, 2)
+    macros["FactorialBOINAllocGainMCSE"] = rate_error
+    macros["FactorialAvgSelectorPCS"] = fmt((cfo + gain) / 2, 2)
+    macros["FactorialAvgAllocPCS"] = fmt((post + rate) / 2, 2)
+    macros["FactorialInteractionPCS"] = fmt(cfo - gain, 2)
+    # The archived contrasts omit RateMin vs PostProb. Use the supplied
+    # interaction MCSE only for the matching production summary.
+    archive = (T / "ablations_paired_contrasts.csv").read_text(encoding="utf8")
+    if hashlib.sha256(archive.encode()).hexdigest() == (
+        "cef37777eb8346e2739cbc76ef4b305d6b810ef5614c680b20490fbd111d7a1c"
+    ):
+        interaction_se = dec("0.14")
+        macros["FactorialInteractionPCSMCSE"] = interaction_se
+        # 4 Var((X+Y)/2) = 2 Var(X) + 2 Var(Y) - Var(X-Y).
+        # Both endpoints of the rounding interval must agree at print precision.
+        for effect, x, y in (
+            ("Selector", macros["AblationVsRateMinPCSMCSE"], error),
+            ("Alloc", macros["AblationVsProBOINPostProbPCSMCSE"], rate_error),
+        ):
+            limits = {
+                fmt(((x**2 + y**2) / 2 - (interaction_se + delta) ** 2 / 4).sqrt(), 2)
+                for delta in (dec("-.005"), dec(".005"))
+            }
+            if len(limits) != 1:
+                raise ValueError("Insufficient precision for factorial MCSE")
+            macros["FactorialAvg" + effect + "PCSMCSE"] = limits.pop()
     macros["FixedCaption"] = (
         "Fixed-scenario correct choice and overdose allocation by regime (Both includes S9; "
         "None omits separate overdose bars; All averages S1--S12)."
@@ -1288,7 +1343,7 @@ def read_pairs(reps):
         reps,
         scenario=FIXED_SCENARIOS,
     )
-    checked(
+    allocation = checked(
         abl[abl.contrast == "PRO-CFO-RateMin - PRO-BOIN"],
         "PRO-CFO-RateMin",
         ["PRO-BOIN"],
@@ -1297,6 +1352,7 @@ def read_pairs(reps):
     )
     return {
         "Selector": selector,
+        "Allocation": allocation,
         "Fixed": checked(
             csv("fixed_paired_contrasts"),
             MAIN[0],
@@ -1383,7 +1439,7 @@ def main():
         pairs[prefix] = grid(
             pd.DataFrame([r for r in raw if r.get("rate") == rate]),
             scenario=WPRT,
-            contrast=["f-PRO-CFO - TITE-PRO-ISO"],
+            contrast=["f-PRO-CFO - TITE-PRO-ISO", "f-PRO-CFO - " + MATCHED],
         )
     for frame, n in [
         (fixed_data, reps),
@@ -1445,6 +1501,8 @@ def main():
         late,
         pairs,
     )
+    # Keep the window sensitivity out of the main table and figure.
+    late = late[late.design != MATCHED]
     scenario_tables(fixed_data)
     tables(fixed_data, random, delay, ablation, case, immediate, late, pairs)
     fixed(fixed_data)

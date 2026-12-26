@@ -724,6 +724,46 @@ def test_wprt_replay_and_patient_prior():
     assert betainc(a, b, 0.825) == pytest.approx(0.90)
 
 
+def test_wprt_matched_tite_window():
+    from experiments import run_studies as studies
+
+    methods = ("PRO-CFO", "f-PRO-CFO", "TITE-PRO-ISO", "TITE-PRO-ISO-1.5m")
+    scenario = {
+        "regime": "safe",
+        "true_mtd": 2,
+        "p_c": [0.01, 0.02],
+        "p_p": [0.01, 0.02],
+    }
+    job = studies.job(
+        np.random.SeedSequence(77),
+        "redesign",
+        "W1",
+        methods,
+        6,
+        scenario,
+        N=15,
+        phi_c=0.2,
+        phi_p=0.55,
+        window=3.0,
+        rate=2.0,
+        kappa=2.0,
+    )
+    with patch.object(pc, "run_delayed_trial", wraps=pc.run_delayed_trial) as run:
+        rows, pairs = studies.simulate(job)
+    assert len(run.call_args_list) == 6 * len(methods)
+    for i in range(0, len(run.call_args_list), len(methods)):
+        calls = run.call_args_list[i : i + len(methods)]
+        assert calls[-1].args[0] == calls[-2].args[0] == "TITE-PRO-ISO"
+        assert calls[-1].kwargs["minwin"] == 1.5
+        assert calls[-2].kwargs.get("minwin", 1.0) == 1.0
+        for key in ("uniforms", "arrivals"):
+            assert all(c.kwargs[key] is calls[0].kwargs[key] for c in calls)
+    assert rows[-1]["design"] == methods[-1]
+    assert rows[-1]["blind_esc_pct"] == 0
+    assert rows[-1]["mean_n2"] > 0
+    assert pairs[-1]["contrast"] == "f-PRO-CFO - TITE-PRO-ISO-1.5m"
+
+
 def test_wprt_matched_duration_and_allocations():
     from experiments.run_studies import job, simulate
 

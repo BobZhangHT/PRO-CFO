@@ -181,9 +181,11 @@ def simulate(job):
             times = pc.generate_arrivals(n, meta["rate"], rng)
         for j, name in enumerate(methods):
             try:
+                matched = name == "TITE-PRO-ISO-1.5m"
+                design = "TITE-PRO-ISO" if matched else name
                 if delayed:
                     t = pc.run_delayed_trial(
-                        name,
+                        design,
                         *args,
                         uniforms=u,
                         arrivals=times,
@@ -194,6 +196,7 @@ def simulate(job):
                         tite_post_stop_enrollment=False,
                         tau_elim=0.95,
                         rng=rng,
+                        **({"minwin": 1.5} if matched else {}),
                     )
                 else:
                     t = pc.run_binary_trial(
@@ -207,7 +210,7 @@ def simulate(job):
                         t,
                         args[2:3] if name in ("CFO", "BOIN", "f-aCFO") else args[2:4],
                         0.95,
-                        design=name,
+                        design=design,
                     )
                 if case:
                     d = t["selected_dose"]
@@ -252,7 +255,7 @@ def simulate(job):
         "fixed": (1, 2, 3, 5),
         "ablations": range(1, len(methods)),
         "delayed": (1, 2, 3),
-        "redesign": (2,) if delayed else (1, 2),
+        "redesign": range(2, len(methods)) if delayed else (1, 2),
     }
     pairs = [(base, j) for j in comparisons.get(meta["study"], ())]
     if meta["study"] == "ablations":
@@ -486,6 +489,7 @@ def walkthrough():
 
 
 def redesign(pool, seed, r):
+    delayed_methods = ("PRO-CFO", "f-PRO-CFO", "TITE-PRO-ISO", "TITE-PRO-ISO-1.5m")
     streams = iter(seed.spawn(18))
     jobs = []
     scenarios = {}
@@ -495,12 +499,12 @@ def redesign(pool, seed, r):
         for methods, reps, settings in [
             (MAIN[:4], min(2000, r), {}),
             (
-                ("PRO-CFO", "f-PRO-CFO", "TITE-PRO-ISO"),
+                delayed_methods,
                 min(1000, r // 2),
                 {"window": 3.0, "rate": 2.0, "inter_arrival": 0.5, "kappa": 2.0},
             ),
             (
-                ("PRO-CFO", "f-PRO-CFO", "TITE-PRO-ISO"),
+                delayed_methods,
                 min(1000, r // 2),
                 {"window": 3.0, "rate": 0.5, "inter_arrival": 2.0, "kappa": 2.0},
             ),
