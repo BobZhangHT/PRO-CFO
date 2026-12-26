@@ -47,6 +47,15 @@ def _weighted_pdf(c, d, u, w):
     )
 
 
+@lru_cache(8192)
+def _fractional_factor(a, b, h, density):
+    # A fractional current dose enters every comparison on its side.
+    u, w = _nodes(h)
+    if density:
+        return _weighted_pdf(np.array([a]), np.array([b]), u, w)
+    return betainc(a, b, u)[None, :]
+
+
 def _triangle(a, b, c, d, h, integer=False, reflected=False):
     """Matrix of P(X < Y <= h), X~Beta(a,b), Y~Beta(c,d)."""
     if integer:
@@ -54,6 +63,9 @@ def _triangle(a, b, c, d, h, integer=False, reflected=False):
         g = _integer_basis(len(c) - 1, h)[1]
         if reflected:
             f, g = f[::-1], g[::-1]
+    elif len(a) == len(c) == 1:
+        f = _fractional_factor(a[0], b[0], h, False)
+        g = _fractional_factor(c[0], d[0], h, True)
     else:
         u, w = _nodes(h)
         f = betainc(a[:, None], b[:, None], u)
@@ -149,7 +161,9 @@ def U_order_above(j: ArrayLike, m: int, phi: float):
     j = _order_counts(j, m, phi)
     if not m:
         return np.ones_like(j)
-    u = min(2 * phi, 1)
+    if phi >= 0.5:
+        return U_order_below(m - j, m, 1 - phi)
+    u = 2 * phi
 
     def interval(a):
         b = m - j + 1
@@ -196,6 +210,8 @@ def _optimal(odds, above, below):
         return float(v[-1])
     lo, hi = (v[k - 1] if k else 0), v[cuts[last]]
     mid = math.sqrt(lo) * math.sqrt(hi) if lo else hi / 2
+    if abs(mid - 1) < 1e-14:
+        return 1.0
     return float(mid if lo <= mid < hi else lo)
 
 
@@ -315,3 +331,81 @@ def pava(y: ArrayLike, w: ArrayLike) -> np.ndarray:
             size += k
         blocks.append((val, weight, size))
     return np.array([v for v, _, k in blocks for _ in range(k)])
+
+
+def _cran_odds(x, m, y, n, phi, integer=False):
+    # CFO.next normalizes the min and max integrals separately at 0.999.
+    low, high, cross = _parts(x, m, y, n, phi, integer)
+    a, b = phi + x, (1 - phi) + (m - x)
+    c, d = phi + y, (1 - phi) + (n - y)
+    tail = _triangle(d, c, b, a, 0.001).T
+    strip = np.outer(betainc(a, b, 0.999), betaincc(c, d, 0.999))
+    above = np.maximum(high - tail, 1e-300)
+    with np.errstate(over="ignore", divide="ignore"):
+        left = above / (low + cross) * (np.maximum(above + cross - strip, 1e-300) / low)
+        return left, 1 / left
+
+
+@lru_cache(1024)
+def _cran_pair(m, n, phi):
+    tables = _cran_odds(np.arange(m + 1), m, np.arange(n + 1), n, phi, True)
+    bm, lm, _ = _weights(m, phi, "uniform")
+    bn, _, hn = _weights(n, phi, "uniform")
+    h0, h1 = np.outer(bm, hn), np.outer(lm, bn)
+
+    def cutoff(table, a, b):
+        order = np.argsort(table.ravel(), kind="stable")
+        risk = (
+            np.cumsum(a.ravel()[order])[:-1] + np.cumsum(b.ravel()[order[::-1]])[-2::-1]
+        )
+        i = risk.argmin()
+        return 0.0 if risk[i] > 1 else table.flat[order[i]]
+
+    return cutoff(tables[0], h0, h1), cutoff(tables[1], h1, h0), *tables
+
+
+@lru_cache(8192)
+def _cran_marginal(x, m, phi):
+    a, b = phi + x, (1 - phi) + (m - x)
+    return (
+        betainc(a, b, phi),
+        betaincc(a, b, phi),
+        betainc(a, b, 0.999),
+        betaincc(a, b, 0.999),
+        _fractional_factor(a, b, phi, False),
+        _fractional_factor(a, b, phi, True),
+        _fractional_factor(b, a, 1 - phi, False),
+        _fractional_factor(b, a, 1 - phi, True),
+        _fractional_factor(b, a, 0.001, False),
+        _fractional_factor(b, a, 0.001, True),
+    )
+
+
+@lru_cache(32768)
+def cran_comparison(x, m, y, n, phi, right):
+    pair = _cran_pair(m, n, phi)
+    i = int(right)
+    if int(x) == x and int(y) == y:
+        v = pair[2 + i][int(x), int(y)]
+    else:
+        if 0.125 <= phi <= 0.75 and max(m, n) <= 100:
+            # For these shapes the singular-power correction in _triangle is zero.
+            below, _, trunc, _, cdf, _, _, upper_pdf, _, tail_pdf = _cran_marginal(
+                x, m, phi
+            )
+            _, above, _, strip, _, pdf, upper_cdf, _, tail_cdf, _ = _cran_marginal(
+                y, n, phi
+            )
+            low = (cdf @ pdf.T).item()
+            high = max(
+                (upper_cdf @ upper_pdf.T).item() - (tail_cdf @ tail_pdf.T).item(),
+                1e-300,
+            )
+            cross = below * above
+            left = (
+                high / (low + cross) * (max(high + cross - trunc * strip, 1e-300) / low)
+            )
+            v = 1 / left if right else left
+        else:
+            v = _cran_odds(np.array([x]), m, np.array([y]), n, phi)[i].item()
+    return float(v), float(pair[i])

@@ -14,7 +14,7 @@ from .designs import (
     select_dt_mtd,
 )
 from .dgm import copula_uniforms
-from .thresholds import comparison
+from .thresholds import cran_comparison
 
 
 def kaplan_meier_survival(
@@ -42,6 +42,8 @@ def fractional_pro_counts(
     onsets: ArrayLike,
     window: float,
     n_doses: int | None = None,
+    *,
+    km_tol: float = 0.0,
 ) -> np.ndarray:
     """Aggregate fractional events by one-based dose. Times are since enrollment."""
     d, u, t = np.asarray(doses), np.asarray(followup, float), np.asarray(onsets, float)
@@ -62,7 +64,7 @@ def fractional_pro_counts(
     y = seen.astype(float)
     if pending.any() and seen.any():
         survival = kaplan_meier_survival(
-            np.minimum(t, u), seen, np.r_[u[pending], window]
+            np.minimum(t, u), seen, np.r_[u[pending] + km_tol, window]
         )
         s = survival[:-1]
         y[pending] = np.clip(
@@ -99,18 +101,14 @@ def _acfo(current, m, x, phi, banned, tau, cache):
     def vote(indices, right):
         odds = threshold = 0.0
         for j in indices:
-            if j + 1 in banned:
-                continue
             a, b = (k, j) if right else (j, k)
-            v, g = comparison(
-                x[a], int(m[a]), x[b], int(m[b]), phi, right, cache, "uniform"
-            )
+            v, g = cran_comparison(x[a], int(m[a]), x[b], int(m[b]), phi, right)
             odds += v
             threshold += g
         return odds > threshold
 
     left = vote(range(k), False)
-    right = vote(range(k + 1, len(m)), True)
+    right = current + 1 not in banned and vote(range(k + 1, len(m)), True)
     return Decision(current + int(right) - int(left), banned, left, right)
 
 
@@ -118,6 +116,8 @@ def _delayed_decision(
     current, m, xs, phi_c, phi_p, banned, tau, cache_c, cache_p, *, observed, **options
 ):
     """Screen fractional clinician counts for f-aCFO and observed counts for PRO-CFO."""
+    if len(xs) == 1:
+        banned = frozenset()  # aCFO re-evaluates imputed safety at every cohort.
     for j, n in enumerate(m):
         if j + 1 in banned:
             break  # eliminated doses always form a suffix
@@ -127,7 +127,7 @@ def _delayed_decision(
         ):
             banned = frozenset(range(j + 1, len(m) + 1))
             if current in banned:
-                return Decision(j, banned)
+                return Decision(current - 1 if len(xs) == 1 and j else j, banned)
             break
     if len(xs) == 1:
         return _acfo(current, m, xs[0], phi_c, banned, tau, cache_c)
@@ -159,6 +159,7 @@ def run_delayed_trial(
     T_p: float = 2.0,
     rate: float = 2.0,
     kappa: float = 1.0,
+    tte_para: float | None = None,
     arrivals=None,
     uniforms=None,
     suspend: bool = False,
@@ -176,8 +177,9 @@ def run_delayed_trial(
 ) -> dict:
     """Matched patient arrivals with queues shifted by any enrollment pause.
 
-    Fractional designs update per arrival after the first cohort. min_complete requires
+    f-aCFO reviews cohorts. f-PRO-CFO reviews arrivals after cohort one. min_complete requires
     a fraction of current-dose patients to finish the clinician window.
+    For f-aCFO, tte_para specifies the fraction of DLTs by half-window.
     Duration includes both follow-up windows for every method.
     TITE-ISO uses the matched cutoff by default (published example .99999).
     For phi_p >= 0.5, iso_prior substitutes the binary patient prior
@@ -225,17 +227,30 @@ def run_delayed_trial(
         or draws.shape != (N, 2)
     ):
         raise ValueError("Invalid matched stream")
+    shapes = np.full(J, kappa, dtype=float)
+    if tte_para is not None:
+        if (
+            not single
+            or not 0 < tte_para < 1
+            or np.any((p[:, 0] <= 0) | (p[:, 0] >= 1))
+        ):
+            raise ValueError(
+                "Fang half-window calibration requires interior f-aCFO risks"
+            )
+        shapes = np.log2(np.log1p(-p[:, 0]) / np.log1p(-tte_para * p[:, 0]))
     onset = np.empty((N, 2))
     dose = np.empty(N, int)
     current = 1
     banned = frozenset()
     trace = [] if trajectory else None
-    step = cohort_size if name == "pro-cfo" else 1
+    step = cohort_size if single or name == "pro-cfo" else 1
     first = 1 if iso else cohort_size
     for end in range(first, N + 1, step):
         block = slice(0 if end == first else end - step, end)
         dose[block] = current
-        onset[block] = weibull_onsets(p[current - 1], windows, kappa, draws[block])
+        onset[block] = weibull_onsets(
+            p[current - 1], windows, shapes[current - 1], draws[block]
+        )
         start = epochs[:end]
         t = onset[:end]
         d = dose[:end]
@@ -243,7 +258,7 @@ def run_delayed_trial(
         final = end == N
         now = start[-1] + T_p if final else epochs[end]
         if name == "pro-cfo":
-            now = max(now, start[-1] + T_p)
+            now = start[-1] + T_p
         if not final and name in ("f-pro-cfo", "f-acfo"):
             mask = d == current
             if suspend:
@@ -253,8 +268,6 @@ def run_delayed_trial(
                 now = max(
                     now, start[mask][int(np.ceil(mask.sum() * min_complete)) - 1] + T_c
                 )
-        if not final:
-            epochs[end:] += now - epochs[end]
         age = now - start
         age = np.where(
             age >= T_p - 1e-12, T_p, np.where(abs(age - T_c) < 1e-12, T_c, age)
@@ -283,7 +296,9 @@ def run_delayed_trial(
             decision = Decision(nxt)
         else:
             xs = [
-                fractional_pro_counts(d, age, t[:, s], w, J)
+                fractional_pro_counts(
+                    d, age, t[:, s], w, J, km_tol=1e-5 if single else 0.0
+                )
                 for s, w in enumerate(windows)
                 if not single or s == 0
             ]
@@ -333,6 +348,7 @@ def run_delayed_trial(
                     phi_p,
                     eliminated=banned,
                     mtd_selector=mtd_selector,
+                    tau_elim=tau_elim,
                 )
         if not final and decision.next_dose > current and not m[decision.next_dose - 1]:
             mask = d == current
@@ -350,6 +366,8 @@ def run_delayed_trial(
                 onset[end] = weibull_onsets(p[current - 1], windows, kappa, draws[end])
                 start, d, t = epochs[: end + 1], dose[: end + 1], onset[: end + 1]
             break
+        if not final and now > epochs[end]:
+            epochs[end:] += now - epochs[end]
         current = decision.next_dose
     # Complete ascertainment for reporting, never for interim decisions.
     events = np.isfinite(t)

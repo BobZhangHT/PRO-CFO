@@ -29,6 +29,7 @@ DELAY = ("f-PRO-CFO", "PRO-CFO", "TITE-PRO-ISO", "f-aCFO")
 ABL = (
     "PRO-CFO",
     "PRO-BOIN-PostProb",
+    "PRO-BOIN",
     "PRO-CFO-UnifPrior",
     "PRO-CFO-LoadSel",
     "PRO-CFO-RateMin",
@@ -115,6 +116,8 @@ def verify_completed(t, targets, tau, *, design):
         if iso:
             a, b = pc.iso_prior(phi, patient=key == "dlts_p", tite=design != "PRO-ISO")
             violation = 1 - betainc(a + x, b + (n - x), phi) > tau
+        elif design in ("CFO", "f-aCFO"):
+            violation = (n >= 3) & (1 - betainc(phi + x, 1 - phi + (n - x), phi) > tau)
         elif design == "BOIN":
             violation = (n >= 3) & (1 - betainc(1 + x, 1 + n - x, phi) > tau)
         else:
@@ -251,7 +254,10 @@ def simulate(job):
         "delayed": (1, 2, 3),
         "redesign": (2,) if delayed else (1, 2),
     }
-    for j in comparisons.get(meta["study"], ()):
+    pairs = [(base, j) for j in comparisons.get(meta["study"], ())]
+    if meta["study"] == "ablations":
+        pairs.extend([(1, 2), (methods.index("PRO-CFO-RateMin"), 2)])
+    for base, j in pairs:
         diff = data[:, base] - data[:, j]
         row = dict(
             **meta, contrast=methods[base] + " - " + methods[j], n_trials=r, n_failed=0

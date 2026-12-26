@@ -9,7 +9,13 @@ from scipy.optimize import brentq
 from scipy.special import betainc, betaincc, betaincinv
 
 from .dgm import copula_uniforms
-from .thresholds import CFOThresholdCache, boin_boundaries, comparison, pava
+from .thresholds import (
+    CFOThresholdCache,
+    boin_boundaries,
+    comparison,
+    cran_comparison,
+    pava,
+)
 
 
 @dataclass(frozen=True)
@@ -26,7 +32,10 @@ def _prior(c, p, a):
     a = c * p if a is None else a
     if not max(0, c + p - 1) < a < min(c, p):
         raise ValueError("Invalid Dirichlet anchor")
-    return np.array([1 - c - p + a, c - a, p - a, a])
+    alpha = np.array([1 - c - p + a, c - a, p - a, a], float)
+    if not np.all(np.isfinite(alpha) & (alpha > 0)):
+        raise ValueError("Invalid Dirichlet anchor")
+    return alpha
 
 
 def joint_dirichlet_posterior(
@@ -93,7 +102,19 @@ def _transition(
         ):
             raise ValueError("Invalid counts or target")
     n = int(m[k])
-    if not safety_checked and n >= 3:
+    if single and not guard and not boin and not safety_checked:
+        x, phi, cache = sources[0]
+        if cache is not None and (
+            cache.phi != phi or cache.prior_shape != "uniform" or max(m) > cache.m_max
+        ):
+            raise ValueError("Cache mismatch")
+        for j in range(max(k - 1, 0), min(k + 2, J)):
+            if m[j] >= 3 and betaincc(phi + x[j], 1 - phi + (m[j] - x[j]), phi) >= tau:
+                banned = banned.union(range(j + 1, J + 1))
+                if j <= k:
+                    return Decision(k, banned)
+                break
+    elif not safety_checked and n >= 3:
         for x, phi, _ in sources:
             uniform = boin and single
             a, b = (1, 1) if uniform else (phi, 1 - phi)
@@ -107,26 +128,32 @@ def _transition(
     down, up, under, over, odds = [], [], [], [], []
     for x, phi, cache in sources:
         rate = x[k] / n
-        under.append(rate < phi)
-        over.append(rate > phi)
+        under.append(rate < phi - 1e-12)
+        over.append(rate > phi + 1e-12)
         if boin:
             e, d = boin_boundaries(phi)
-            down.append(left and rate >= d)
-            up.append(right and rate <= e)
+            down.append(left and rate > d + 1e-12)
+            up.append(right and rate <= e + 1e-12)
         else:
+
+            def compare(x, m, y, n, phi, right, cache, prior):
+                if single and not guard:
+                    return cran_comparison(x, m, y, n, phi, right)
+                return comparison(x, m, y, n, phi, right, cache, prior)
+
             l = r = None
             if left:
-                l, gl = comparison(
+                l, gl = compare(
                     x[k - 1], int(m[k - 1]), x[k], n, phi, False, cache, prior_shape
                 )
             if right:
-                r, gr = comparison(
+                r, gr = compare(
                     x[k], n, x[k + 1], int(m[k + 1]), phi, True, cache, prior_shape
                 )
                 if geometric and m[k + 1] == 0:
                     product *= r / max(gr, 1e-15)
-            down.append(left and l > gl)
-            up.append(right and r > gr)
+            down.append(left and l > gl * (1 + 1e-12))
+            up.append(right and r > gr * (1 + 1e-12))
             odds.append((l, r))
     vl = any(down)
     if geometric:
@@ -192,7 +219,7 @@ def cfo_next_dose(
     use_coherence_guard: bool = False,
     cache_c: Cache = None,
 ) -> Decision:
-    """Clinician-only CFO with optional finite-sample guard."""
+    """CRAN CFO by default. Guarded reduction uses full-support uniform thresholds."""
     return _transition(
         current,
         m,
@@ -231,7 +258,7 @@ def pro_boin_next_dose(
     eliminated=(),
     tau_elim: float = 0.95,
 ) -> Decision:
-    """Matched dual elimination and voting with BOIN boundaries."""
+    """Use BOIN boundaries with PRO-CFO dual Beta(phi, 1-phi) elimination at >= tau."""
     return _transition(
         current,
         m,
@@ -264,9 +291,19 @@ def select_dt_mtd(
     eliminated=(),
     mtd_selector: str = "posterior_prob",
     boin: bool = False,
+    tau_elim: float = 0.95,
 ) -> int:
     """Restrict PAVA to eligible tried doses. Omit x_p for clinician-only selection."""
     m = np.asarray(m)
+    cfo = mtd_selector == "cfo_isotonic"
+    if x_p is None and (cfo or boin):
+        a, b = (phi_c, 1 - phi_c) if cfo else (1, 1)
+        y = np.asarray(x_c)
+        unsafe = np.flatnonzero(
+            (m >= 3) & (betaincc(a + y, b + (m - y), phi_c) > tau_elim)
+        )
+        if unsafe.size:
+            eliminated = set(eliminated).union(range(unsafe[0] + 1, len(m) + 1))
     idx = np.array(
         [i for i, n in enumerate(m) if n > 0 and i + 1 not in eliminated], int
     )
@@ -285,13 +322,15 @@ def select_dt_mtd(
 
     def fit(x, phi):
         y = np.asarray(x)[idx]
-        if mtd_selector == "cfo_isotonic":
-            return pava(y / n, n)
+        if cfo or boin or mtd_selector == "component_min":
+            a, b = (phi, 1 - phi) if cfo else (0.05, 0.05)
+            total = n + a + b
+            var = (y + a) * (n - y + b) / (total**2 * (total + 1))
+            return pava((y + a) / total, 1 / var) + np.arange(1, len(n) + 1) * 1e-10
         if posterior:
             return pava(betaincc(phi + y, (1 - phi) + (n - y), phi), n)
         mu = (y + 0.05) / (n + 0.1)
-        weights = (n + 1.1) / (mu * (1 - mu)) if boin else n
-        return pava(mu, weights)
+        return pava(mu, n)
 
     c = fit(x_c, phi_c)
     if not boin and mtd_selector == "normalized_load":
@@ -299,6 +338,11 @@ def select_dt_mtd(
         if x_p is not None:
             load = np.maximum(load, fit(x_p, phi_p) / phi_p)
         return _pick_closest(load, 1.0, idx)
+    if cfo or boin or mtd_selector == "component_min":
+        kc = int(idx[np.argmin(abs(c - phi_c))]) + 1
+        if x_p is None:
+            return kc
+        return min(kc, int(idx[np.argmin(abs(fit(x_p, phi_p) - phi_p))]) + 1)
     kc = _pick_closest(c, 0.5 if posterior else phi_c, idx)
     if x_p is None:
         return kc
@@ -521,6 +565,7 @@ def run_binary_trial(
             phi_p,
             eliminated=banned,
             mtd_selector=mtd_selector,
+            tau_elim=tau_elim,
             boin=not matched and name in ("boin", "pro-boin"),
         )
     return _result(selected, cells, trace, n_cohorts * cohort_size)

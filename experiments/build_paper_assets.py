@@ -3,7 +3,8 @@
 import json
 import re
 import sys
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
+from fractions import Fraction
 from itertools import pairwise
 from pathlib import Path
 
@@ -61,12 +62,30 @@ def dec(value):
     number = Decimal(str(value))
     if not number.is_finite():
         raise ValueError(f"Nonfinite result {value}")
+    # Recover count fractions only within floating summation noise.
+    if not isinstance(value, Decimal) and abs(number) >= Decimal("1e-8"):
+        r = Fraction(number).limit_denominator(100000)
+        exact = Decimal(r.numerator) / r.denominator
+        if abs(exact - number) < Decimal("1e-11"):
+            return exact
     return number
 
 
 def fmt(value, digits=1):
-    rounded = dec(value).quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP)
+    unit = Decimal(1).scaleb(-digits)
+    number = dec(value)
+    # Repeating rational means may fall one Decimal ulp below a half unit.
+    half = (number / unit).to_integral_value(rounding="ROUND_FLOOR") * unit + unit / 2
+    if abs(number - half) < min(Decimal("1e-11"), unit * Decimal("1e-8")):
+        number = half
+    rounded = number.quantize(unit, rounding=ROUND_HALF_UP)
     return format(rounded or abs(rounded), "f")
+
+
+def fmt_mcse(value, digits=2):
+    if 0 < value < dec(".005"):
+        digits = max(digits, 1 - dec(value).adjusted())
+    return fmt(value, digits)
 
 
 def latex_count(value):
@@ -325,6 +344,7 @@ def redesign(data):
 ABLATIONS = (
     "PRO-CFO",
     "PRO-BOIN-PostProb",
+    "PRO-BOIN",
     "PRO-CFO-UnifPrior",
     "PRO-CFO-LoadSel",
     "PRO-CFO-RateMin",
@@ -350,7 +370,7 @@ METHOD = {
     "TITE-PRO-ISO": "TiteISO",
     "f-aCFO": "FractionalACFO",
     "PRO-BOIN-PostProb": "ProBOINPostProb",
-    **{name: name.split("-")[-1] for name in ABLATIONS[2:]},
+    **{name: name.split("-")[-1] for name in ABLATIONS[3:]},
 }
 METRICS = {
     "pcs": "PCS",
@@ -430,6 +450,12 @@ def odds_tex(value):
     return format(rounded.normalize(), "f")
 
 
+def mcse_bound(errors):
+    return format(
+        dec(max(errors)).quantize(Decimal(".01"), rounding=ROUND_CEILING), "f"
+    )
+
+
 def redesign_tables(case, immediate, delayed):
     rows = []
     for frame, setting, methods in [
@@ -475,10 +501,17 @@ def redesign_tables(case, immediate, delayed):
         "Prospective redesign of NCT04458402 ($N = 15$, immediate and three-month delayed outcomes).",
         ["Setting", "Metric", "Design", *WPRT, "Mean"],
         rows,
-        rf"Immediate ($R={latex_count(immediate.n_trials.iloc[0])}$) and delayed "
-        rf"($R={latex_count(delayed.n_trials.iloc[0])}$ per rate $\lambda$ in patients/month) "
-        r"simulations; PCS and OD are percentages, months include follow-up, and published "
-        r"values are unpaired \citep[Table~2]{wages2023wprt}.",
+        r"OD denotes overdose allocation. Simulated MCSEs $\le "
+        + mcse_bound(
+            [
+                g[k].max()
+                for g in (immediate, delayed)
+                for k in ("pcs_mcse", "od_alloc_mcse")
+            ]
+        )
+        + r"$ pp and $\le "
+        + mcse_bound(delayed.mean_duration_mcse)
+        + r"$ months. Published PCS from \citet[Table~2]{wages2023wprt}.",
         font=r"\footnotesize",
     )
 
@@ -684,7 +717,7 @@ def paired_table(frame, delayed=False):
         for metric in ("PCS", "ODAlloc", "Months") if delayed else ("PCS", "ODAlloc"):
             estimate, se = stats[metric]
             digits = 4 if metric == "Months" and abs(estimate) < dec(".05") else 2
-            row.append(f"{fmt(estimate, digits)} ({fmt(se, digits)})")
+            row.append(f"{fmt(estimate, digits)} ({fmt_mcse(se, digits)})")
         rows.append(row)
     table(
         "delayed_paired" if delayed else "paired",
@@ -790,6 +823,17 @@ def tables(fixed, random, delay, ablation, case, immediate, late, pairs):
     )
 
     reps = f"{int(fixed.n_trials.iloc[0]):,}".replace(",", "{,}")
+    bounds = [
+        mcse(group[key + "_mcse"])
+        for df in (fixed, ablation)
+        for _, group in df.groupby("design")
+        for key in ("pcs", "mtd_alloc", "od_sel", "od_alloc")
+    ]
+    bounds.extend(
+        mcse(group.early_stop_mcse)
+        for df in (fixed, ablation)
+        for _, group in df[df.regime == "overtoxic"].groupby("design")
+    )
     panel_table(
         "fixed_and_ablations",
         "Fixed-scenario operating characteristics and component ablations across twelve scenarios.",
@@ -806,9 +850,9 @@ def tables(fixed, random, delay, ablation, case, immediate, late, pairs):
                 with_stops(ablation),
             ),
         ],
-        "Values are percentages; early stop averages S11--S12 only, and all other columns "
-        "average S1--S12 equally (conditional 10-scenario PRO-CFO target allocation is "
-        rf"{targets[FIXED.index('PRO-CFO')]}\%). OD denotes overdose; variants are defined in Section 3.1.",
+        r"Section 3.1 defines the ablations. Percentages average S1--S12 (early stop, S11--S12). OD denotes overdose. All MCSEs $\le "
+        + mcse_bound(bounds)
+        + r"$ pp.",
         shared_header=[*heads, "Early stop"],
     )
 
@@ -835,11 +879,24 @@ def tables(fixed, random, delay, ablation, case, immediate, late, pairs):
         font=r"\footnotesize",
     )
 
+    bounds = [
+        overall.loc[overall.design.isin(IMMEDIATE), k + "_mcse"].max()
+        for k in ("pcs", "mtd_alloc", "od_sel", "od_alloc", "early_stop")
+    ]
+    times = []
     delayed_rows = []
     for rate, g in delay.groupby("rate"):
         ref = mean(g.loc[g.design == "PRO-CFO", "mean_duration"])
         for name, group in g.groupby("design", sort=False):
             months = mean(group.mean_duration)
+            times.append(mcse(group.mean_duration_mcse))
+            bounds.extend(
+                mcse(group[k + "_mcse"]) for k in ("pcs", "od_alloc", "blind_esc")
+            )
+            # Conservative delta-method bound by the triangle inequality.
+            ref_error = mcse(g.loc[g.design == "PRO-CFO", "mean_duration_mcse"])
+            if name != "PRO-CFO":
+                bounds.append(100 * (times[-1] + months / ref * ref_error) / ref)
             delayed_rows.append(
                 [
                     fmt(rate, 0),
@@ -892,9 +949,11 @@ def tables(fixed, random, delay, ablation, case, immediate, late, pairs):
                 delayed_rows,
             ),
         ],
-        r"Values are percentages except months; OD denotes overdose. Accrual $\lambda$ is in "
-        r"patients/month; reduction compares mean months against PRO-CFO, and immature counts "
-        r"untried escalations before $T_P/2$ or a P-DLT.",
+        r"Immature is the \% of trials with $\ge 1$ escalation to an untried dose before anyone at the current dose reaches $T_P/2$ or reports a P-DLT. MCSEs $\le "
+        + mcse_bound(bounds)
+        + r"$ pp and $\le "
+        + mcse_bound(times)
+        + r"$ months.",
     )
     table(
         "ablations",
@@ -1016,7 +1075,8 @@ def ranges(macros, prefix, levels):
             ("Max", max(values)),
             ("Range", max(values) - min(values)),
         ):
-            macros[prefix + suffix + tag] = fmt(value, 2)
+            formatter = fmt_mcse if suffix.endswith("MCSE") else fmt
+            macros[prefix + suffix + tag] = formatter(value, 2)
 
 
 def paper_macros(
@@ -1150,6 +1210,14 @@ def paper_macros(
     ranges(macros, "Random", list(GAPS.values()))
     ranges(macros, "Delayed", list(RATES.values()))
     ranges(macros, "OffTarget", ["OffTarget" + word for word in WORDS])
+    deficits = [-macros[g + "VsProISOPCS"] for g in GAPS.values()]
+    macros["RandomPCSDeficitMin"] = fmt(min(deficits), 2)
+    macros["RandomPCSDeficitMax"] = fmt(max(deficits), 2)
+    macros["UnifPriorTargetLoss"] = fmt(macros["AblationVsUnifPriorTargetAlloc"], 2)
+    macros["UnifPriorODReduction"] = fmt(macros["AblationVsUnifPriorODAlloc"], 2)
+    gain, error = pair_stats(pairs["Selector"])["PCS"]
+    macros["MatchedBOINSelectorGain"] = fmt(gain, 2)
+    macros["MatchedBOINSelectorGainMCSE"] = error
     macros["FixedCaption"] = (
         "Fixed-scenario correct choice and overdose allocation by regime (Both includes S9; "
         "None omits separate overdose bars; All averages S1--S12)."
@@ -1184,6 +1252,8 @@ def paper_macros(
             and abs(macros[name.removesuffix("MCSE")]) < dec(".05")
         ):
             digits = 4
+        if name.endswith("MCSE"):
+            return fmt_mcse(value, digits)
         return fmt(value, digits)
 
     (T / "paper_macros.tex").write_text(
@@ -1210,7 +1280,23 @@ def read_pairs(reps):
         return result
 
     delayed_reps = 100 if reps == 200 else 2000
+    abl = csv("ablations_paired_contrasts")
+    selector = checked(
+        abl[abl.contrast == "PRO-BOIN-PostProb - PRO-BOIN"],
+        "PRO-BOIN-PostProb",
+        ["PRO-BOIN"],
+        reps,
+        scenario=FIXED_SCENARIOS,
+    )
+    checked(
+        abl[abl.contrast == "PRO-CFO-RateMin - PRO-BOIN"],
+        "PRO-CFO-RateMin",
+        ["PRO-BOIN"],
+        reps,
+        scenario=FIXED_SCENARIOS,
+    )
     return {
+        "Selector": selector,
         "Fixed": checked(
             csv("fixed_paired_contrasts"),
             MAIN[0],
@@ -1219,7 +1305,7 @@ def read_pairs(reps):
             scenario=FIXED_SCENARIOS,
         ),
         "Ablation": checked(
-            csv("ablations_paired_contrasts"),
+            abl[abl.contrast.str.startswith("PRO-CFO - ")],
             MAIN[0],
             ABLATIONS[1:],
             reps,
